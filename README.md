@@ -1,0 +1,71 @@
+# boundary-battery
+
+A small, dependency-free behavioral battery for **thinking-boundary defects in
+served quantized reasoning models** — the failure class that KL/PPL and
+greedy-smoke gates are structurally blind to.
+
+Quantized reasoning models (DeepSeek-V4-Flash, Qwen3-thinking, etc.) can stutter
+or fail to emit a clean `</think>` under **sampling** on specific prompt shapes,
+while the answer itself stays correct. Argmax gates (greedy-smoke) take the path
+where the boundary token still wins; distributional gates (KL/PPL) average a
+per-token near-tie at one boundary position into noise. Under a token cap the
+model then never reaches its answer — it presents as a hang. This battery
+samples the boundary directly and scores it mechanically.
+
+It talks to any **OpenAI-compatible** `/v1` endpoint (vLLM, etc.). Standard
+library only — no torch, no deps.
+
+## What's here
+
+- **`battery.py`** — the reusable instrument. Generates sampled completions over
+  a fixed prompt set (terse / short_qa / open families, with a numeric
+  boundary-stressing sub-stratum), and applies a **frozen scorer** that
+  classifies each generation as `loop` (>1 `</think>`), `zero_tag_runaway`
+  (0 `</think>` and `finish != stop`), `eos_in_think`, `verbose`, or `clean`.
+  The primary endpoint is the composite `loop OR zero_tag_runaway`. Correctness
+  is scored only on clean generations, on the answer region after the first
+  `</think>`, by word-boundary match. Writes one JSONL row per generation.
+  Read conditions are inlined in the module docstring (they were pre-registered
+  before any data existed).
+
+- **`analyze_battery.py`** — a **study-specific decision harness**, included as a
+  worked template. It applies a pre-registered arm-vs-control decision rule
+  (Fisher exact one-sided, guard strata) that was written for one specific
+  ship question. The *scorer* and *battery* in `battery.py` are general; this
+  file's thresholds and the arm names it references are ours — adapt them, or
+  just reuse the `stratum` / `fisher_one_sided` helpers.
+
+## Usage
+
+```bash
+# 1. generate — point at a served model, tag the arm
+python3 battery.py <served-model-name> myarm \
+    --base-url http://localhost:8000 --reps 6 --out-dir .
+
+# high-rep numeric sub-stratum (the boundary-stressing prompts)
+python3 battery.py <served-model-name> myarm-ext \
+    --prompt-ids T1,T2,T3,T5,T10 --reps 24 --tag stackext
+
+# 2. read — arm vs a control JSONL (template; adapt the decision to your study)
+python3 analyze_battery.py --control control-main.jsonl --v2ayot myarm-main.jsonl
+
+# self-tests (no server needed)
+python3 battery.py --selftest
+python3 analyze_battery.py --selftest
+```
+
+## Why it exists
+
+Built during a DeepSeek-V4-Flash-0731 quantization study. Three independently
+built quants of that model had WikiText-2 PPL within ~3% of each other — all
+would pass a PPL gate — yet their composite battery scores spanned a 6× range
+(14/180 → 83/180). PPL could not distinguish the clean artifact from the broken
+one; the battery could, and localized the defect to specific numeric prompts,
+which let a calibration-content change eliminate it (7/48 → 0/48 on the boundary
+sub-stratum). The takeaway that generalizes: a quantization ship gate wants a
+**behavioral component alongside** its KL/PPL, because the boundary-token
+distribution under sampling is an axis those gates can't see.
+
+## License
+
+Apache-2.0.
