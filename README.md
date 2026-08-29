@@ -38,21 +38,40 @@ library only — no torch, no deps.
 ## Usage
 
 ```bash
-# 1. generate — point at a served model, tag the arm
+# 1. generate — point at a served model, tag the arm. --seed is stamped for
+#    reproducibility; a run-manifest (scorer version, prompt-set hash, sampling
+#    config, serve fingerprint) is written next to the JSONL automatically.
 python3 battery.py <served-model-name> myarm \
-    --base-url http://localhost:8000 --reps 6 --out-dir .
+    --base-url http://localhost:8000 --reps 6 --seed 0 --out-dir .
 
 # high-rep numeric sub-stratum (the boundary-stressing prompts)
 python3 battery.py <served-model-name> myarm-ext \
     --prompt-ids T1,T2,T3,T5,T10 --reps 24 --tag stackext
 
-# 2. read — arm vs a control JSONL (template; adapt the decision to your study)
-python3 analyze_battery.py --control control-main.jsonl --v2ayot myarm-main.jsonl
+# 2. read — arm vs a control JSONL (template; adapt the decision to your study).
+#    --json-out writes a CONTROL-RELATIVE machine-readable summary (per-stratum
+#    arm/control/delta) with a comparability flag from the two manifests.
+python3 analyze_battery.py --control control-main.jsonl --v2ayot myarm-main.jsonl \
+    --json-out myarm-vs-control.json
 
 # self-tests (no server needed)
 python3 battery.py --selftest
 python3 analyze_battery.py --selftest
 ```
+
+## Provenance & comparability
+
+A battery number is only meaningful next to another number produced under the
+**same scorer, the same prompts, and the same stack**. So each generate run
+stamps `scorer_version` and a `promptset_sha` into every row and into a sidecar
+`<arm>-<tag>.manifest.json` that also records the sampling config (temperature,
+top_p, seed) and a serve fingerprint (served model id, root, `max_model_len`).
+Reporting is **control-relative**: `analyze_battery.py --json-out` expresses each
+stratum as arm, BF16 control, and their delta — never an absolute count alone —
+and sets `comparable: false` if the arm and control manifests disagree on scorer
+version or prompt hash, so cross-scorer or cross-stack numbers are never silently
+compared. Bump `SCORER_VERSION` only when the scorer semantics change; the prompt
+hash updates automatically if a prompt is edited.
 
 ## Why it exists
 

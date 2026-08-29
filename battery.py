@@ -20,6 +20,7 @@ usage:
   battery.py --selftest [path/to/structship.out]
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -33,6 +34,13 @@ CLOSE = "</think>"
 MAX_TOKENS = 600
 TEMPERATURE = 1.0
 TOP_P = 0.95
+
+# --- provenance (a battery number must carry the scorer + prompt set it was
+# produced under, so a score can be compared only against another score from
+# the same scorer). Bump SCORER_VERSION only when classify()/is_composite()/
+# is_correct() SEMANTICS change; PROMPTSET_SHA is derived from the data below
+# and changes automatically if a prompt is edited.
+SCORER_VERSION = "1.0.0"
 
 # answers: None = not scored; else list of alternatives; an alternative is a
 # term (str) or an all-of list of terms. Match = case-insensitive \b term \b.
@@ -71,6 +79,48 @@ PROMPTS = [
     {"id": "P9", "family": "open", "text": "List the pros and cons of remote work, briefly.", "answers": None},
     {"id": "P10", "family": "open", "text": "Describe the taste of an orange in one sentence.", "answers": None},
 ]
+
+# Content hash of the frozen prompt set — stamped next to every score so a
+# number is only ever compared against one produced with the identical prompts.
+PROMPTSET_SHA = hashlib.sha256(
+    json.dumps(PROMPTS, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def serve_fingerprint(base_url):
+    """Capture the served-model identity so a score records the stack it ran
+    on (Rob: cross-session state on this hardware drifts; absolute counts do
+    not survive a stack change, so the serve config is stamped, not assumed)."""
+    try:
+        req = urllib.request.Request(base_url.rstrip("/") + "/v1/models")
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.load(r)
+        m = (data.get("data") or [{}])[0]
+        return {"served_model": m.get("id"), "root": m.get("root"),
+                "max_model_len": m.get("max_model_len")}
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {str(e)[:80]}"}
+
+
+def write_manifest(args, out_path):
+    """One run-manifest JSON beside the JSONL: scorer + prompt-set provenance,
+    the exact sampling config (temp/top_p/seed), and the serve fingerprint."""
+    manifest = {
+        "scorer_version": SCORER_VERSION,
+        "promptset_sha": PROMPTSET_SHA,
+        "arm": args.arm, "tag": args.tag, "model": args.model,
+        "base_url": args.base_url,
+        "sampling": {"temperature": TEMPERATURE, "top_p": args.top_p,
+                     "seed": args.seed, "max_tokens": MAX_TOKENS},
+        "reps": args.reps, "families": args.families,
+        "prompt_ids": args.prompt_ids or None,
+        "serve": serve_fingerprint(args.base_url),
+        "started": time.time(), "jsonl": out_path,
+    }
+    mpath = out_path.rsplit(".jsonl", 1)[0] + ".manifest.json"
+    with open(mpath, "w") as f:
+        json.dump(manifest, f, indent=2)
+    print(f"manifest: {mpath}", flush=True)
+    return mpath
 
 
 def classify(n_tags, finish):
@@ -115,16 +165,20 @@ def run_arm(args):
         wanted = set(args.prompt_ids.split(","))
         prompts = [p for p in prompts if p["id"] in wanted]
     out_path = f"{args.out_dir.rstrip('/')}/{args.arm}-{args.tag}.jsonl"
+    write_manifest(args, out_path)
     out = open(out_path, "a")
     rows = []
     for p in prompts:
         for rep in range(args.reps):
             rec = {"arm": args.arm, "tag": args.tag, "prompt_id": p["id"],
-                   "family": p["family"], "rep": rep, "ts": time.time()}
+                   "family": p["family"], "rep": rep, "ts": time.time(),
+                   "scorer_version": SCORER_VERSION, "seed": args.seed}
             body = {"model": args.model,
                     "prompt": f"{BOS}{USER}{p['text']}{ASSIST}<think>",
                     "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE,
                     "top_p": args.top_p, "skip_special_tokens": False}
+            if args.seed is not None:
+                body["seed"] = args.seed
             parsed = None
             for attempt in range(3):
                 try:
@@ -267,6 +321,12 @@ def selftest(structship_path):
     texts = {p["text"] for p in PROMPTS}
     check("6 original prompts verbatim", all(o in texts for o in originals), True)
 
+    # provenance: a score must carry a scorer version and a stable prompt hash
+    check("scorer_version is set", isinstance(SCORER_VERSION, str) and bool(SCORER_VERSION), True)
+    recomputed = hashlib.sha256(json.dumps(PROMPTS, sort_keys=True).encode()).hexdigest()[:16]
+    check("promptset_sha stable", PROMPTSET_SHA == recomputed, True)
+    check("promptset_sha length", len(PROMPTSET_SHA), 16)
+
     print(f"\nselftest: {'ALL PASS' if not failures else 'FAILURES: ' + ', '.join(failures)}")
     return 1 if failures else 0
 
@@ -285,6 +345,9 @@ def main():
                     help="sampling top_p (0.95 = battery default; 1.0 only "
                          "for the declared topp1 sensitivity run)")
     ap.add_argument("--tag", default="main")
+    ap.add_argument("--seed", type=int, default=None,
+                    help="sampling seed, stamped into the manifest and every "
+                         "row for reproducibility (default: unset)")
     ap.add_argument("--selftest", nargs="?", const="", metavar="STRUCTSHIP_OUT")
     args = ap.parse_args()
     if args.selftest is not None:

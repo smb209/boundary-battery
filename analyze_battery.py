@@ -244,8 +244,55 @@ def selftest():
     check("extension rate-scaled offender", decide(mk(dict(tprompts), reps=12), v2_ext)[0],
           "SHIP DEFENSIBLE")
 
+    # control-relative summary: arm 2/60 terse vs control 0/60 -> delta 0.0333
+    sj = summary_json(mk(dict(tprompts)), mk({**tprompts, "T3": 2}),
+                      "arm", "control")
+    check("summary delta terse", sj["strata"]["terse"]["delta_rate"], 0.0333)
+    check("summary arm composite", sj["strata"]["terse"]["arm"]["composite"], 2)
+    check("summary control composite", sj["strata"]["terse"]["control"]["composite"], 0)
+
     print(f"\nselftest: {'ALL PASS' if not fails else 'FAILURES: ' + ', '.join(fails)}")
     return 1 if fails else 0
+
+
+def read_manifest(jsonl_path):
+    mp = jsonl_path.rsplit(".jsonl", 1)[0] + ".manifest.json"
+    try:
+        with open(mp) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def summary_json(control_rows, arm_rows, arm_name, control_name,
+                 arm_manifest=None, control_manifest=None):
+    """Control-RELATIVE machine-readable summary (general, not the ship rule).
+
+    A battery score is only meaningful against a BF16 control measured on the
+    same stack/session, so every stratum is reported as arm, control, and their
+    delta — never an absolute count alone. Scorer + prompt-set provenance is
+    carried from the arm/control manifests and a comparability flag is set, so
+    two numbers are never silently compared across scorer versions or stacks."""
+    def strat(rows, fam):
+        c, n = stratum(rows, fam)
+        return {"composite": c, "n": n, "rate": round(c / n, 4) if n else None}
+    am, cm = arm_manifest or {}, control_manifest or {}
+    comparable = None
+    if arm_manifest and control_manifest:
+        comparable = (am.get("scorer_version") == cm.get("scorer_version")
+                      and am.get("promptset_sha") == cm.get("promptset_sha"))
+    out = {"arm": arm_name, "control": control_name,
+           "scorer_version": am.get("scorer_version"),
+           "promptset_sha": am.get("promptset_sha"),
+           "arm_serve": am.get("serve"), "control_serve": cm.get("serve"),
+           "comparable": comparable, "strata": {}}
+    for fam in ("terse", "short_qa", "open", None):
+        a, c = strat(arm_rows, fam), strat(control_rows, fam)
+        delta = (round(a["rate"] - c["rate"], 4)
+                 if a["rate"] is not None and c["rate"] is not None else None)
+        out["strata"][fam or "POOLED"] = {"arm": a, "control": c,
+                                          "delta_rate": delta}
+    return out
 
 
 def main():
@@ -253,6 +300,9 @@ def main():
     ap.add_argument("--control")
     ap.add_argument("--v2ayot")
     ap.add_argument("--arm", action="append", default=[], metavar="name=file")
+    ap.add_argument("--json-out", metavar="PATH",
+                    help="write a control-relative JSON summary (arm vs "
+                         "control delta per stratum, with provenance)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
@@ -287,6 +337,14 @@ def main():
         name, _, path = spec.partition("=")
         rows, errs = load(path)
         descriptive(name, rows, errs)
+    if args.json_out:
+        s = summary_json(ctrl, v2, "v2ayot", "official-control",
+                         read_manifest(args.v2ayot), read_manifest(args.control))
+        with open(args.json_out, "w") as f:
+            json.dump(s, f, indent=2)
+        comp = s["comparable"]
+        print(f"\ncontrol-relative summary -> {args.json_out}"
+              + ("" if comp is None else f"  (comparable={comp})"))
     verdict, lines = decide(ctrl, v2)
     print("\n=== PRE-REGISTERED DECISION ===")
     for l in lines:
