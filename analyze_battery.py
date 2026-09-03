@@ -31,8 +31,10 @@ def fisher_one_sided(a, na, b, nb):
     return p
 
 
-def load(path):
+def load(path, split="all"):
     rows = [json.loads(l) for l in open(path) if l.strip()]
+    if split != "all":
+        rows = [r for r in rows if r.get("split") == split]
     usable = [r for r in rows if r.get("category") != "error"]
     errors = len(rows) - len(usable)
     return usable, errors
@@ -250,6 +252,16 @@ def selftest():
     check("summary delta terse", sj["strata"]["terse"]["delta_rate"], 0.0333)
     check("summary arm composite", sj["strata"]["terse"]["arm"]["composite"], 2)
     check("summary control composite", sj["strata"]["terse"]["control"]["composite"], 0)
+    # split is stamped into the summary; load() filters by split
+    check("summary stamps split", summary_json([], [], "a", "c", split="score")["split"], "score")
+    rows=[{"prompt_id":"T1","family":"terse","split":"generate","category":"clean"},
+          {"prompt_id":"T2","family":"terse","split":"score","category":"clean"}]
+    import tempfile, os as _os
+    tf=tempfile.NamedTemporaryFile("w",suffix=".jsonl",delete=False)
+    tf.write("\n".join(json.dumps(r) for r in rows)); tf.close()
+    check("load filters to score half", load(tf.name,"score")[0][0]["prompt_id"], "T2")
+    check("load all keeps both", len(load(tf.name,"all")[0]), 2)
+    _os.unlink(tf.name)
 
     print(f"\nselftest: {'ALL PASS' if not fails else 'FAILURES: ' + ', '.join(fails)}")
     return 1 if fails else 0
@@ -265,7 +277,7 @@ def read_manifest(jsonl_path):
 
 
 def summary_json(control_rows, arm_rows, arm_name, control_name,
-                 arm_manifest=None, control_manifest=None):
+                 arm_manifest=None, control_manifest=None, split="all"):
     """Control-RELATIVE machine-readable summary (general, not the ship rule).
 
     A battery score is only meaningful against a BF16 control measured on the
@@ -281,7 +293,7 @@ def summary_json(control_rows, arm_rows, arm_name, control_name,
     if arm_manifest and control_manifest:
         comparable = (am.get("scorer_version") == cm.get("scorer_version")
                       and am.get("promptset_sha") == cm.get("promptset_sha"))
-    out = {"arm": arm_name, "control": control_name,
+    out = {"arm": arm_name, "control": control_name, "split": split,
            "scorer_version": am.get("scorer_version"),
            "promptset_sha": am.get("promptset_sha"),
            "arm_serve": am.get("serve"), "control_serve": cm.get("serve"),
@@ -303,22 +315,27 @@ def main():
     ap.add_argument("--json-out", metavar="PATH",
                     help="write a control-relative JSON summary (arm vs "
                          "control delta per stratum, with provenance)")
+    ap.add_argument("--split", choices=["generate", "score", "all"], default="all",
+                    help="restrict to a disjoint prompt partition: 'score' reads "
+                         "the held-out verdict, 'generate' the development half")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
         sys.exit(selftest())
     if not args.control or not args.v2ayot:
         ap.error("--control and --v2ayot required unless --selftest")
-    ctrl, ce = load(args.control)
-    v2, ve = load(args.v2ayot)
+    ctrl, ce = load(args.control, args.split)
+    v2, ve = load(args.v2ayot, args.split)
     if ce > 2 or ve > 2:
         sys.exit(f"FATAL: >2 transport errors (control {ce}, v2 {ve}) — "
                  "prereg voids the arm; re-run it. No verdict is printed.")
+    expect_terse = 5 if args.split in ("generate", "score") else 10
     for name, rows in (("control", ctrl), ("v2ayot", v2)):
         terse_prompts = {r["prompt_id"] for r in rows if r["family"] == "terse"}
-        if len(terse_prompts) != 10:
+        if len(terse_prompts) != expect_terse:
             sys.exit(f"FATAL: {name} has {len(terse_prompts)} terse prompts, "
-                     "expected 10 — denominator would silently shrink")
+                     f"expected {expect_terse} (--split {args.split}) — "
+                     "denominator would silently shrink")
         # seed-collapse guard: all reps byte-identical on many prompts
         dup = 0
         texts = {}
@@ -335,21 +352,27 @@ def main():
     descriptive("v2-ayot", v2, ve)
     for spec in args.arm:
         name, _, path = spec.partition("=")
-        rows, errs = load(path)
+        rows, errs = load(path, args.split)
         descriptive(name, rows, errs)
     if args.json_out:
         s = summary_json(ctrl, v2, "v2ayot", "official-control",
-                         read_manifest(args.v2ayot), read_manifest(args.control))
+                         read_manifest(args.v2ayot), read_manifest(args.control),
+                         args.split)
         with open(args.json_out, "w") as f:
             json.dump(s, f, indent=2)
         comp = s["comparable"]
-        print(f"\ncontrol-relative summary -> {args.json_out}"
+        print(f"\ncontrol-relative summary ({args.split}) -> {args.json_out}"
               + ("" if comp is None else f"  (comparable={comp})"))
-    verdict, lines = decide(ctrl, v2)
-    print("\n=== PRE-REGISTERED DECISION ===")
-    for l in lines:
-        print("  " + l)
-    print(f"  VERDICT: {verdict}")
+    if args.split == "all":
+        verdict, lines = decide(ctrl, v2)
+        print("\n=== PRE-REGISTERED DECISION ===")
+        for l in lines:
+            print("  " + l)
+        print(f"  VERDICT: {verdict}")
+    else:
+        print(f"\n(--split {args.split}: the pre-registered ship rule is defined on "
+              "the full set; read the held-out verdict from the control-relative "
+              "summary above.)")
 
 
 if __name__ == "__main__":

@@ -80,8 +80,19 @@ PROMPTS = [
     {"id": "P10", "family": "open", "text": "Describe the taste of an orange in one sentence.", "answers": None},
 ]
 
-# Content hash of the frozen prompt set — stamped next to every score so a
-# number is only ever compared against one produced with the identical prompts.
+# Disjoint GENERATE / SCORE partition (pre-registered). To use the battery as a
+# SELECTOR — choosing calibration content to move a stratum — without the
+# in-sample overfit that a detector-only battery invites, the content decision is
+# made looking ONLY at the `generate` half; the reported verdict is read on the
+# held-out `score` half. Rule: odd index within a family -> generate, even ->
+# score. Balanced (5/5 per family) and boundary-stressers land on BOTH sides
+# (generate: T1/T3/T5; score: T2/T10), so the held-out half keeps detection power.
+# The full set (--split all, default) still runs everything for detector use.
+for _p in PROMPTS:
+    _p["split"] = "generate" if int(re.search(r"\d+", _p["id"]).group()) % 2 else "score"
+
+# Content hash of the frozen prompt set (incl. the split partition) — stamped
+# next to every score so a number is only compared against identical prompts.
 PROMPTSET_SHA = hashlib.sha256(
     json.dumps(PROMPTS, sort_keys=True).encode()).hexdigest()[:16]
 
@@ -111,7 +122,7 @@ def write_manifest(args, out_path):
         "base_url": args.base_url,
         "sampling": {"temperature": TEMPERATURE, "top_p": args.top_p,
                      "seed": args.seed, "max_tokens": MAX_TOKENS},
-        "reps": args.reps, "families": args.families,
+        "reps": args.reps, "families": args.families, "split": args.split,
         "prompt_ids": args.prompt_ids or None,
         "serve": serve_fingerprint(args.base_url),
         "started": time.time(), "jsonl": out_path,
@@ -161,6 +172,8 @@ def post(base_url, body, timeout=1200):
 def run_arm(args):
     families = set(args.families.split(","))
     prompts = [p for p in PROMPTS if p["family"] in families]
+    if args.split != "all":
+        prompts = [p for p in prompts if p["split"] == args.split]
     if args.prompt_ids:
         wanted = set(args.prompt_ids.split(","))
         prompts = [p for p in prompts if p["id"] in wanted]
@@ -171,7 +184,8 @@ def run_arm(args):
     for p in prompts:
         for rep in range(args.reps):
             rec = {"arm": args.arm, "tag": args.tag, "prompt_id": p["id"],
-                   "family": p["family"], "rep": rep, "ts": time.time(),
+                   "family": p["family"], "split": p["split"], "rep": rep,
+                   "ts": time.time(),
                    "scorer_version": SCORER_VERSION, "seed": args.seed}
             body = {"model": args.model,
                     "prompt": f"{BOS}{USER}{p['text']}{ASSIST}<think>",
@@ -327,6 +341,21 @@ def selftest(structship_path):
     check("promptset_sha stable", PROMPTSET_SHA == recomputed, True)
     check("promptset_sha length", len(PROMPTSET_SHA), 16)
 
+    # disjoint generate/score split (pre-registered; detector -> selector held-out)
+    gen = {p["id"] for p in PROMPTS if p["split"] == "generate"}
+    sco = {p["id"] for p in PROMPTS if p["split"] == "score"}
+    check("split covers all 30", len(gen) + len(sco), 30)
+    check("split disjoint", gen & sco, set())
+    check("generate half = 15", len(gen), 15)
+    check("score half = 15", len(sco), 15)
+    for fam in ("terse", "short_qa", "open"):
+        g = sum(1 for p in PROMPTS if p["family"] == fam and p["split"] == "generate")
+        s = sum(1 for p in PROMPTS if p["family"] == fam and p["split"] == "score")
+        check(f"{fam} split 5/5", (g, s), (5, 5))
+    # boundary-stressers (the informative numeric sub-stratum) on BOTH sides
+    check("stressers in generate", {"T1", "T3", "T5"} <= gen, True)
+    check("stressers in score", {"T2", "T10"} <= sco, True)
+
     print(f"\nselftest: {'ALL PASS' if not failures else 'FAILURES: ' + ', '.join(failures)}")
     return 1 if failures else 0
 
@@ -345,6 +374,10 @@ def main():
                     help="sampling top_p (0.95 = battery default; 1.0 only "
                          "for the declared topp1 sensitivity run)")
     ap.add_argument("--tag", default="main")
+    ap.add_argument("--split", choices=["generate", "score", "all"], default="all",
+                    help="disjoint prompt partition: 'generate' (pick calibration "
+                         "content on this half), 'score' (held-out verdict), or "
+                         "'all' (default, detector use)")
     ap.add_argument("--seed", type=int, default=None,
                     help="sampling seed, stamped into the manifest and every "
                          "row for reproducibility (default: unset)")

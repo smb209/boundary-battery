@@ -73,6 +73,38 @@ version or prompt hash, so cross-scorer or cross-stack numbers are never silentl
 compared. Bump `SCORER_VERSION` only when the scorer semantics change; the prompt
 hash updates automatically if a prompt is edited.
 
+## Detector vs. selector — the disjoint generate/score split
+
+Used as a **detector**, the battery just flags a boundary defect, and the full
+prompt set is fine (`--split all`, the default). But if you use it to **select** —
+to *choose* calibration content that moves a stratum — scoring on the same prompts
+you tuned against is in-sample, and the number overstates the gain. (This is the
+exact trap a DSV4-Flash re-quant fell into: numeric-triplet calibration moved the
+numeric stratum, and a paired tool-eval bench later showed the "win" cost hard
+tool-use.)
+
+So the prompt set carries a **pre-registered, disjoint partition**: odd index
+within a family → `generate`, even → `score`. Balanced 5/5 per family, with
+boundary-stressers on both sides (`generate`: T1/T3/T5; `score`: T2/T10) so the
+held-out half keeps detection power. Choose calibration content looking only at
+the generate half; report the verdict on the held-out score half:
+
+```bash
+# development — pick calibration content against this half only
+python3 battery.py <model> myarm --split generate --seed 0
+# held-out verdict — never looked at during development
+python3 battery.py <model> myarm-score --split score --seed 0
+python3 analyze_battery.py --control ctrl-score.jsonl --v2ayot myarm-score.jsonl \
+    --split score --json-out verdict.json
+```
+
+Every row and manifest stamps its `split`; `--json-out` records it too. The
+partition is part of the prompt set, so editing it moves `promptset_sha` and a
+number can't be silently compared across a different split. Selecting on the
+battery still wants a **second axis with veto power** (a tool bench) alongside the
+held-out score — the score half controls in-sample overfit, the veto axis catches
+capability the battery can't see.
+
 ## Why it exists
 
 Built during a DeepSeek-V4-Flash-0731 quantization study. Three independently
